@@ -5,3 +5,4 @@ dist
 .git
 .env
 .env-docker
+.verify

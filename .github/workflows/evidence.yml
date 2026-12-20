@@ -1,0 +1,13 @@
+name: evidence
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+permissions: {}
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    steps:
+      - name: PR has a Verification section
+        env:
+          BODY: ${{ github.event.pull_request.body }}
+        run: printf '%s' "$BODY" | grep -qiE '^#+ *(Verification|Evidência)' || { echo "::error::Missing Verification section in the PR description"; exit 1; }
