@@ -15,7 +15,7 @@ describe('Request log (e2e)', () => {
   let app: INestApplication;
   let farmerRepository: FarmerRepository;
   let farmRepository: FarmRepository;
-  let logged: Promise<string>;
+  let logSpy: jest.SpyInstance;
 
   beforeAll(async () => {
     const moduleFixture: TestingModule = await Test.createTestingModule({
@@ -37,74 +37,97 @@ describe('Request log (e2e)', () => {
     jest.spyOn(farmerRepository, 'getFarmerById').mockResolvedValue(undefined);
     jest.spyOn(farmerRepository, 'createFarmer').mockResolvedValue(uuid);
     jest.spyOn(farmRepository, 'getFarms').mockResolvedValue([]);
-    logged = new Promise((resolve) => {
-      jest.spyOn(Logger.prototype, 'log').mockImplementation(resolve);
-    });
+    logSpy = jest.spyOn(Logger.prototype, 'log').mockImplementation();
   });
 
   afterAll(() => app.close());
 
-  it('logs the body field names without their values', async () => {
+  // 'finish' may fire just after the client gets the response.
+  async function logged(): Promise<string> {
+    for (let i = 0; i < 100 && !logSpy.mock.calls.length; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(logSpy).toHaveBeenCalledTimes(1);
+    return logSpy.mock.calls[0][0];
+  }
+
+  it('logs the body field names without their values on create', async () => {
     await request(app.getHttpServer())
       .post('/farmer')
       .send({ name: 'Maria Teste', document: '292.057.320-95' })
       .expect(201);
 
-    const log = await logged;
+    const log = await logged();
     expect(log).toMatch(/^POST \/farmer - Status: 201 - Time: \d+ms/);
     expect(log).toContain('Body fields: ["name","document"]');
-    expect(log).not.toContain('Maria');
-    expect(log).not.toContain('292');
+    expect(log).not.toMatch(/Maria|292/);
   });
 
-  it('does not log a document used as a field name', async () => {
+  it('logs the body field names without their values on update', async () => {
     await request(app.getHttpServer())
-      .post('/farmer')
-      .send({ '29205732095': 'x' })
-      .expect(400);
+      .patch(`/farmer/${uuid}`)
+      .send({ name: 'Maria Teste' })
+      .expect(404);
 
-    expect(await logged).toContain('Body fields: ["***"]');
+    const log = await logged();
+    expect(log).toContain('Body fields: ["name"]');
+    expect(log).not.toContain('Maria');
   });
 
   it.each([
-    ['CPF with digits only', '29205732095'],
-    ['formatted CPF', '292.057.320-95'],
-    ['encoded CNPJ', '33.487.511%2F0001-39'],
-  ])('masks a %s in the path', async (_, document) => {
-    await request(app.getHttpServer()).get(`/farmer/${document}`).expect(404);
-
-    expect(await logged).toMatch(/^GET \/farmer\/\*\*\* - Status: 404/);
-  });
-
-  it('masks an unencoded CNPJ that spans two path segments', async () => {
+    ['JSON sent as a form', '{"name":"Maria Teste"}'],
+    ['a name with an unescaped &', 'name=Joao&Maria'],
+    ['a document as a field name', '29205732095=x'],
+  ])('masks unknown body fields: %s', async (_, payload) => {
     await request(app.getHttpServer())
-      .get('/farmer/33.487.511/0001-39')
+      .patch(`/farmer/${uuid}`)
+      .type('form')
+      .send(payload)
       .expect(404);
 
-    expect(await logged).toMatch(/^GET \/farmer\/\*\*\*\/\*\*\* - /);
+    const log = await logged();
+    expect(log).toMatch(/Body fields: \[.*"\*\*\*"\]/);
+    expect(log).not.toMatch(/Maria|292/);
   });
 
-  it('keeps UUIDs in the path', async () => {
+  it.each([
+    ['CPF with digits only', '29205732095', '***'],
+    ['formatted CPF', '292.057.320-95', '***'],
+    ['encoded CNPJ', '33.487.511%2F0001-39', '***'],
+    ['CNPJ spanning two segments', '33.487.511/0001-39', '***/***'],
+    ['name', 'Maria', '***'],
+  ])('masks a %s in the path', async (_, value, expected) => {
+    await request(app.getHttpServer()).get(`/farmer/${value}`).expect(404);
+
+    const log = await logged();
+    expect(log.startsWith(`GET /farmer/${expected} - Status: 404`)).toBe(true);
+    expect(log).not.toMatch(/Maria|292|33\.487|0001/);
+  });
+
+  it('keeps known routes and UUIDs in the path', async () => {
     await request(app.getHttpServer()).get(`/farmer/${uuid}`).expect(404);
 
-    expect(await logged).toMatch(new RegExp(`^GET /farmer/${uuid} - `));
+    expect(await logged()).toMatch(new RegExp(`^GET /farmer/${uuid} - `));
   });
 
   it('keeps UUIDs in the query', async () => {
     await request(app.getHttpServer()).get(`/farm?farmer=${uuid}`).expect(200);
 
-    const log = await logged;
+    const log = await logged();
     expect(log).toMatch(/^GET \/farm - /);
     expect(log).toContain(`Query: {"farmer":"${uuid}"}`);
   });
 
-  it('masks a document in the query', async () => {
-    await request(app.getHttpServer())
-      .get('/farm?farmer=292.057.320-95')
-      .expect(200);
+  it.each([
+    ['document', 'farmer=292.057.320-95', '{"farmer":"***"}'],
+    ['name', 'farmer=Maria', '{"farmer":"***"}'],
+    ['repeated value', 'farmer=Maria&farmer=292', '{"farmer":"***"}'],
+    ['unknown parameter', 'Maria=292', '{"***":"***"}'],
+  ])('masks a %s in the query', async (_, query, expected) => {
+    await request(app.getHttpServer()).get(`/farm?${query}`).expect(200);
 
-    const log = await logged;
-    expect(log).toContain('Query: {"farmer":"***"}');
-    expect(log).not.toContain('292');
+    const log = await logged();
+    expect(log).toContain(`Query: ${expected}`);
+    expect(log).not.toMatch(/Maria|292/);
   });
 });
